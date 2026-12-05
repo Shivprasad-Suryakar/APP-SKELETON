@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-test-publish:
+    name: Build, Scan, Smoke-Test & Publish
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Validate server syntax
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --check server.js
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Docker metadata (tags & OCI labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=ref,event=pr
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build container image (load locally for testing)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Smoke-test container (health, readiness, config & 503 check)
+        run: |
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}"
+
+          # 1. Verify /api/ready returns 503 when required env vars are missing
+          docker run --detach --rm --name app-unconfigured -p 3001:3000 "$IMAGE"
+          trap 'docker stop app-unconfigured app-configured >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 20); do
+            curl -sf http://127.0.0.1:3001/api/health >/dev/null && break
+            sleep 0.5
+          done
+
+          READY_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3001/api/ready)
+          [ "$READY_CODE" -eq 503 ] || { echo "Expected 503 when unconfigured, got $READY_CODE"; exit 1; }
+          docker stop app-unconfigured >/dev/null
+
+          # 2. Verify configured container passes /api/health, /api/ready, and /api/config
+          docker run --detach --rm --name app-configured -p 3000:3000 \
+            -e APP_ENV=production \
+            -e APP_REGION=ap-south-1 \
+            -e DEPLOYMENT_ID=${{ github.sha }} \
+            -e LOG_LEVEL=info \
+            "$IMAGE"
+
+          for i in $(seq 1 20); do
+            curl -sf http://127.0.0.1:3000/api/health >/dev/null && break
+            sleep 0.5
+          done
+
+          curl -sf http://127.0.0.1:3000/api/health | grep -q '"status":"ok"'
+          curl -sf http://127.0.0.1:3000/api/ready | grep -q '"status":"ready"'
+          curl -sf http://127.0.0.1:3000/api/config | grep -q '"environment":"production"'
+
+          # 3. Check container native Docker HEALTHCHECK status
+          HEALTH=$(docker inspect --format='{{.State.Health.Status}}' app-configured)
+          echo "Container health status: $HEALTH"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push immutable image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
