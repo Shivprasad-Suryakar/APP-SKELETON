@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+
+jobs:
+  validate-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check
+        run: node --check server.js
+
+      - name: Smoke test health and readiness endpoints
+        run: |
+          APP_ENV=ci APP_REGION=killercoda DEPLOYMENT_ID=ci-test PORT=3000 node server.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:3000/api/health > /dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+
+          curl -sf http://127.0.0.1:3000/api/health | grep -q '"status":"ok"'
+          curl -sf http://127.0.0.1:3000/api/ready | grep -q '"status":"ready"'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: devops-intern-app:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
