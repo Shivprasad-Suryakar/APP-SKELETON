@@ -1,0 +1,18 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: devops-intern-app
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      APP_NAME: "${APP_NAME:-Ops Starter}"
+      APP_ENV: "${APP_ENV:-dev}"
+      APP_VERSION: "${APP_VERSION:-0.1.0}"
+      APP_REGION: "${APP_REGION:-ap-south-1}"
+      INSTANCE_ID: "${INSTANCE_ID:-local-dev-1}"
+      DEPLOYMENT_ID: "${DEPLOYMENT_ID:-local-001}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      PORT: "${PORT:-3000}"
+    restart: unless-stopped
